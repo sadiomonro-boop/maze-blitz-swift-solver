@@ -1,8 +1,9 @@
 """64-Maze Blitz: fastest exact shortest-path solver for batches of grid mazes.
 
 Reads one batch from /input/<id>.in and writes one answer per maze to
-/output/<id>.out (file I/O is the graded path; stdin/stdout is only a
-fallback when /input holds no file). Each answer is the fewest 4-directional
+/output/<id>.out (file I/O is the graded path; the directories come from
+MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR when the grader sets them, and
+stdin/stdout is only a fallback when no input file exists). Each answer is the fewest 4-directional
 steps from 'S' to 'E', or -1 when 'E' cannot be reached.
 
 Method: a bidirectional breadth-first search over a flat grid padded with
@@ -201,7 +202,12 @@ def solve_batch(data):
 
 
 def main():
-    in_dir = '/input'
+    # The grader mounts the case input and output under /input and
+    # /output, and names those mounts in the environment (MAKEFUN_INPUT_DIR
+    # and MAKEFUN_OUTPUT_DIR) so the same program runs on every driver:
+    # on the process driver they point at host directories instead.
+    in_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
+    out_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
     names = []
     try:
         names = os.listdir(in_dir)
@@ -212,9 +218,9 @@ def main():
         with open(os.path.join(in_dir, name), 'rb') as fh:
             data = fh.read()
         answers = solve_batch(data)
-        os.makedirs('/output', exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
         stem = name[:-3] if name.endswith('.in') else name
-        with open(os.path.join('/output', stem + '.out'), 'w') as fh:
+        with open(os.path.join(out_dir, stem + '.out'), 'w') as fh:
             fh.write(answers)
     else:
         # Fallback only: no /input file, so use stdin/stdout instead.

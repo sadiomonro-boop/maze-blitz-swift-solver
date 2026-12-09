@@ -11,11 +11,17 @@ walls, expanding level by level from the side whose current frontier is
 smaller. Two distance arrays (0 = unvisited, otherwise distance + 1) let a
 meeting be detected the moment either side touches a cell the other side
 has already reached, which settles long or unreachable mazes after
-exploring only a fraction of the grid. For mazes where both ends are far
-apart in a straight line -- a nearly open grid, or a long winding corridor
--- the two frontiers cannot help each other, so a plain single-ended BFS
-with one queue is used instead. The choice is made per maze from two
-cheap features (open fraction, Manhattan distance) measured while parsing.
+exploring only a fraction of the grid. When the two ends are far apart on
+a nearly open grid the two frontiers cannot help each other, so a plain
+single-ended BFS with one queue is used instead; everywhere else the
+bidirectional search wins -- in particular when one end sits in a small
+walled pocket, where a single-ended search would walk the whole open grid
+before giving up while the pocket side exhausts itself in a few steps.
+A bounded probe from the start tells a narrow corridor apart from open
+ground: when the frontier stays tiny for a few hundred cells, the plain
+search is used there too.
+The choice is made per maze from two cheap features (open fraction,
+Manhattan distance) measured while parsing, plus the probe.
 """
 
 import os
@@ -151,6 +157,51 @@ def solve_single(grid, width, n, start, goal):
     return -1
 
 
+def corridor_like(grid, width, n, start, budget=384):
+    """Bounded BFS from start; True when the frontier stays narrow.
+
+    Expands at most `budget` cells level by level and reports whether
+    every level held at most four cells. A one-cell-wide corridor (or a
+    tiny component) never widens, so a plain BFS is cheapest there; an
+    open or dense maze widens within a few levels, so the bidirectional
+    search earns its keep. The probe only routes between two solvers
+    that both return the exact answer, so it cannot change a result.
+    """
+    seen = bytearray(n)
+    seen[start] = 1
+    cur = [start]
+    g = grid
+    w = width
+    expanded = 0
+    while cur:
+        if len(cur) > 4:
+            return False
+        if expanded + len(cur) > budget:
+            return True
+        expanded += len(cur)
+        nxt = []
+        ap = nxt.append
+        for u in cur:
+            v = u - 1
+            if not seen[v] and g[v] != WALL:
+                seen[v] = 1
+                ap(v)
+            v = u + 1
+            if not seen[v] and g[v] != WALL:
+                seen[v] = 1
+                ap(v)
+            v = u - w
+            if not seen[v] and g[v] != WALL:
+                seen[v] = 1
+                ap(v)
+            v = u + w
+            if not seen[v] and g[v] != WALL:
+                seen[v] = 1
+                ap(v)
+        cur = nxt
+    return True
+
+
 def solve_maze(rows, nrows, ncols):
     """Build the padded grid for one maze and solve it."""
     width = ncols + 2
@@ -169,22 +220,29 @@ def solve_maze(rows, nrows, ncols):
         if j >= 0:
             goal = base + j
             goal_r, goal_c = ri, j
-    # Far-apart ends on a near-open grid, or on a sparse winding maze,
-    # gain nothing from searching both ends: one queue is cheaper.
+    # Far-apart ends on a near-open grid gain nothing from searching both
+    # ends: one queue is cheaper than two distance arrays. Sparse mazes
+    # stay bidirectional unless the probe finds a narrow corridor: when
+    # one end is shut in a small pocket, the pocket side exhausts itself
+    # in a few steps instead of the search walking the whole open
+    # component before concluding -1.
     manhattan = abs(start_r - goal_r) + abs(start_c - goal_c)
     if manhattan * 10 >= 9 * (nrows + ncols):
         walls = 0
         for row in rows:
             walls += row.count(b'#')
         cells = nrows * ncols
-        open_frac = (cells - walls) / cells
-        if open_frac >= 0.99 or open_frac <= 0.65:
+        if (cells - walls) * 100 >= 99 * cells:
+            return solve_single(grid, width, total, start, goal)
+        if corridor_like(grid, width, total, start):
             return solve_single(grid, width, total, start, goal)
     return solve_bidir(grid, width, total, start, goal)
 
 
 def solve_batch(data):
     """Parse a whole batch and return the answers as one text block."""
+    if data[:3] == b'\xef\xbb\xbf':
+        data = data[3:]
     toks = data.split()
     if not toks:
         return ''
@@ -206,15 +264,29 @@ def main():
     # /output, and names those mounts in the environment (MAKEFUN_INPUT_DIR
     # and MAKEFUN_OUTPUT_DIR) so the same program runs on every driver:
     # on the process driver they point at host directories instead.
-    in_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
+    # Prefer the environment directory, but fall back to /input when it
+    # is unset or does not exist; prefer a *.in file when several files
+    # share the directory.
     out_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
     names = []
-    try:
-        names = os.listdir(in_dir)
-    except OSError:
-        names = []
+    in_dir = None
+    cands = []
+    env_dir = os.environ.get('MAKEFUN_INPUT_DIR')
+    if env_dir:
+        cands.append(env_dir)
+    if '/input' not in cands:
+        cands.append('/input')
+    for cand in cands:
+        try:
+            got = os.listdir(cand)
+        except OSError:
+            continue
+        if got:
+            in_dir, names = cand, got
+            break
     if names:
-        name = sorted(names)[0]
+        ins = [n for n in names if n.endswith('.in')]
+        name = sorted(ins)[0] if ins else sorted(names)[0]
         with open(os.path.join(in_dir, name), 'rb') as fh:
             data = fh.read()
         answers = solve_batch(data)

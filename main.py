@@ -3,126 +3,155 @@
 Reads one batch from /input/<id>.in and writes one answer per maze to
 /output/<id>.out (file I/O is the graded path; the directories come from
 MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR when the grader sets them, and
-stdin/stdout is only a fallback when no input file exists). Each answer is the fewest 4-directional
-steps from 'S' to 'E', or -1 when 'E' cannot be reached.
+stdin/stdout is only a fallback when no input file exists). Each answer is
+the fewest 4-directional steps from 'S' to 'E', or -1 when 'E' cannot be
+reached.
 
-Method: a bidirectional breadth-first search over a flat grid padded with
-walls, expanding level by level from the side whose current frontier is
-smaller. Two distance arrays (0 = unvisited, otherwise distance + 1) let a
-meeting be detected the moment either side touches a cell the other side
-has already reached, which settles long or unreachable mazes after
-exploring only a fraction of the grid. When the two ends are far apart on
-a nearly open grid the two frontiers cannot help each other, so a plain
-single-ended BFS with one queue is used instead; everywhere else the
-bidirectional search wins -- in particular when one end sits in a small
-walled pocket, where a single-ended search would walk the whole open grid
-before giving up while the pocket side exhausts itself in a few steps.
-A bounded probe from the start tells a narrow corridor apart from open
-ground: when the frontier stays tiny for a few hundred cells, the plain
-search is used there too.
-The choice is made per maze from two cheap features (open fraction,
-Manhattan distance) measured while parsing, plus the probe.
+How it is fast: the grid is held as one big integer, one bit per cell, with
+a guard bit between rows so a shift can never wrap from one row into the
+next. A whole BFS level is then a handful of big-int shifts and ANDs, which
+CPython executes in C over all rows at once. That is the workhorse for
+open, dense, room and cave mazes, where the frontier is wide.
+
+A whole-grid level costs the same however narrow the frontier is, so it
+loses on long winding corridors, where a plain per-cell search visits far
+fewer cells. Two cheap probes decide per maze: a bounded whole-grid
+expansion out of 'S' (and, when that is wide, out of 'E') that watches the
+frontier stay at most four cells wide. A narrow start means a corridor, so
+a single-ended flat BFS runs there; a narrow end with a wide start means a
+winding maze with a long tail, so a bidirectional flat BFS runs there; when
+both ends are wide the whole-grid bidirectional search runs, seeded with
+the two probes' states so their levels are not expanded twice.
+
+Everything returns the exact shortest distance: the bitset search is a
+level-by-level BFS, the probes are exact BFS prefixes (a hit or an
+exhausted frontier inside a probe settles the maze), and both flat
+searches are plain breadth-first searches.
 """
 
 import os
 import sys
 
 WALL = 35  # ord('#')
+PROBE_LEVELS = 32
+PROBE_WIDTH = 4
+# Whole rows joined with '\n', then translated: wall or row guard -> '0',
+# any open cell ('.', 'S', 'E') -> '1'; int(..., 2) builds the open mask.
+_TR = bytes.maketrans(b'#SE.\n', b'01110')
 
 
-def solve_bidir(grid, width, n, start, goal):
-    """Bidirectional BFS. Returns the shortest S->E distance, or -1."""
-    dist_s = [0] * n
-    dist_e = [0] * n
-    dist_s[start] = 1
-    dist_e[goal] = 1
-    q_s = [start]
-    q_e = [goal]
-    ap_s = q_s.append
-    ap_e = q_e.append
-    h_s = 0
-    h_e = 0
-    end_s = 1
-    end_e = 1
-    ds = 0
-    de = 0
-    g = grid
-    w = width
+def _bit(row, col, nrows, ncols):
+    """Bit position of (row, col) in the whole-grid integer."""
+    width = ncols + 1
+    return (nrows - 1 - row) * width + (ncols - 1 - col)
+
+
+def _probe(open_mask, width, start, target, limit):
+    """Bounded whole-grid expansion out of `start`.
+
+    Returns (status, depth, frontier, unvisited):
+      status  1: the expansion reached `target` at `depth` steps.
+      status -1: the frontier died out; `target` is unreachable.
+      status  0: the frontier grew wider than PROBE_WIDTH cells at
+                 `depth`; `frontier`/`unvisited` are that level's state.
+      status  2: the frontier stayed narrow for all `limit` levels.
+    The returned state is an exact BFS prefix, so a caller may keep
+    expanding from it instead of starting over.
+    """
+    frontier = start
+    unvisited = open_mask ^ start
+    depth = 0
+    while depth < limit:
+        depth += 1
+        nxt = (((frontier << 1) | (frontier >> 1)
+                | (frontier << width) | (frontier >> width)) & unvisited)
+        if nxt & target:
+            return 1, depth, nxt, unvisited
+        if not nxt:
+            return -1, depth, nxt, unvisited
+        unvisited ^= nxt
+        if nxt.bit_count() > PROBE_WIDTH:
+            return 0, depth, nxt, unvisited
+        frontier = nxt
+    return 2, depth, frontier, unvisited
+
+
+def _wg_bidir(open_mask, width, start, goal):
+    """Whole-grid bidirectional bitset BFS from scratch."""
+    front_s = start
+    front_e = goal
+    unvis_s = open_mask ^ start
+    unvis_e = open_mask ^ goal
+    ds = de = 0
     while True:
-        if end_s - h_s <= end_e - h_e:
-            # One level out from S; nodes on it sit at depth ds.
-            ds += 1
-            while h_s < end_s:
-                u = q_s[h_s]
-                h_s += 1
-                v = u - 1
-                if dist_e[v]:
-                    return ds + dist_e[v] - 1
-                if not dist_s[v] and g[v] != WALL:
-                    dist_s[v] = ds + 1
-                    ap_s(v)
-                v = u + 1
-                if dist_e[v]:
-                    return ds + dist_e[v] - 1
-                if not dist_s[v] and g[v] != WALL:
-                    dist_s[v] = ds + 1
-                    ap_s(v)
-                v = u - w
-                if dist_e[v]:
-                    return ds + dist_e[v] - 1
-                if not dist_s[v] and g[v] != WALL:
-                    dist_s[v] = ds + 1
-                    ap_s(v)
-                v = u + w
-                if dist_e[v]:
-                    return ds + dist_e[v] - 1
-                if not dist_s[v] and g[v] != WALL:
-                    dist_s[v] = ds + 1
-                    ap_s(v)
-            if h_s == len(q_s):
-                return -1
-            end_s = len(q_s)
-        else:
-            # One level out from E; symmetric to the S side.
-            de += 1
-            while h_e < end_e:
-                u = q_e[h_e]
-                h_e += 1
-                v = u - 1
-                if dist_s[v]:
-                    return dist_s[v] + de - 1
-                if not dist_e[v] and g[v] != WALL:
-                    dist_e[v] = de + 1
-                    ap_e(v)
-                v = u + 1
-                if dist_s[v]:
-                    return dist_s[v] + de - 1
-                if not dist_e[v] and g[v] != WALL:
-                    dist_e[v] = de + 1
-                    ap_e(v)
-                v = u - w
-                if dist_s[v]:
-                    return dist_s[v] + de - 1
-                if not dist_e[v] and g[v] != WALL:
-                    dist_e[v] = de + 1
-                    ap_e(v)
-                v = u + w
-                if dist_s[v]:
-                    return dist_s[v] + de - 1
-                if not dist_e[v] and g[v] != WALL:
-                    dist_e[v] = de + 1
-                    ap_e(v)
-            if h_e == len(q_e):
-                return -1
-            end_e = len(q_e)
+        ds += 1
+        nxt = (((front_s << 1) | (front_s >> 1)
+                | (front_s << width) | (front_s >> width)) & unvis_s)
+        if nxt & front_e:
+            return ds + de
+        if not nxt:
+            return -1
+        unvis_s ^= nxt
+        front_s = nxt
+        de += 1
+        nxt = (((front_e << 1) | (front_e >> 1)
+                | (front_e << width) | (front_e >> width)) & unvis_e)
+        if nxt & front_s:
+            return ds + de
+        if not nxt:
+            return -1
+        unvis_e ^= nxt
+        front_e = nxt
 
 
-def solve_single(grid, width, n, start, goal):
-    """Single-ended BFS with one queue. Returns the distance, or -1."""
+def _wg_bidir_seeded(open_mask, width, front_s, unvis_s, ds,
+                     front_e, unvis_e, de):
+    """Whole-grid bidirectional bitset BFS continuing two BFS prefixes.
+
+    Only called when the two visited sets are disjoint, which means the
+    true distance is at least ds + de, so the first frontier meeting the
+    continued search finds is the exact shortest distance.
+    """
+    while True:
+        ds += 1
+        nxt = (((front_s << 1) | (front_s >> 1)
+                | (front_s << width) | (front_s >> width)) & unvis_s)
+        if nxt & front_e:
+            return ds + de
+        if not nxt:
+            return -1
+        unvis_s ^= nxt
+        front_s = nxt
+        de += 1
+        nxt = (((front_e << 1) | (front_e >> 1)
+                | (front_e << width) | (front_e >> width)) & unvis_e)
+        if nxt & front_s:
+            return ds + de
+        if not nxt:
+            return -1
+        unvis_e ^= nxt
+        front_e = nxt
+
+
+def _build_flat(rows, nrows, ncols, sr, sc, er, ec):
+    """Padded flat grid (walls around the edge) for the per-cell searches."""
+    width = ncols + 2
+    total = (nrows + 2) * width
+    grid = bytearray(b'#' * total)
+    for ri, row in enumerate(rows):
+        base = (ri + 1) * width + 1
+        grid[base:base + ncols] = row
+    start = (sr + 1) * width + 1 + sc
+    goal = (er + 1) * width + 1 + ec
+    return grid, width, total, start, goal
+
+
+def _flat_single(grid, width, n, start, goal):
+    """Single-ended BFS over the flat grid, one queue, goal on enqueue."""
     dist = [0] * n
     dist[start] = 1
     queue = [start]
-    ap = queue.append
+    append = queue.append
     head = 0
     g = grid
     w = width
@@ -135,108 +164,159 @@ def solve_single(grid, width, n, start, goal):
             if v == goal:
                 return du
             dist[v] = du + 1
-            ap(v)
+            append(v)
         v = u + 1
         if not dist[v] and g[v] != WALL:
             if v == goal:
                 return du
             dist[v] = du + 1
-            ap(v)
+            append(v)
         v = u - w
         if not dist[v] and g[v] != WALL:
             if v == goal:
                 return du
             dist[v] = du + 1
-            ap(v)
+            append(v)
         v = u + w
         if not dist[v] and g[v] != WALL:
             if v == goal:
                 return du
             dist[v] = du + 1
-            ap(v)
+            append(v)
     return -1
 
 
-def corridor_like(grid, width, n, start, budget=384):
-    """Bounded BFS from start; True when the frontier stays narrow.
+def _flat_bidir(grid, width, n, start, goal):
+    """Bidirectional BFS over the flat grid, smaller frontier first.
 
-    Expands at most `budget` cells level by level and reports whether
-    every level held at most four cells. A one-cell-wide corridor (or a
-    tiny component) never widens, so a plain BFS is cheapest there; an
-    open or dense maze widens within a few levels, so the bidirectional
-    search earns its keep. The probe only routes between two solvers
-    that both return the exact answer, so it cannot change a result.
+    Two distance arrays (0 = unvisited, else distance + 1). Each round
+    expands one whole level from the side whose current frontier is
+    smaller; touching a cell the other side has reached settles the
+    distance at once, and a side that grows nothing settles -1.
     """
-    seen = bytearray(n)
-    seen[start] = 1
-    cur = [start]
+    dist_s = [0] * n
+    dist_e = [0] * n
+    dist_s[start] = 1
+    dist_e[goal] = 1
+    q_s = [start]
+    q_e = [goal]
+    h_s = h_e = 0
+    end_s = end_e = 1
+    ds = de = 0
     g = grid
     w = width
-    expanded = 0
-    while cur:
-        if len(cur) > 4:
-            return False
-        if expanded + len(cur) > budget:
-            return True
-        expanded += len(cur)
-        nxt = []
-        ap = nxt.append
-        for u in cur:
-            v = u - 1
-            if not seen[v] and g[v] != WALL:
-                seen[v] = 1
-                ap(v)
-            v = u + 1
-            if not seen[v] and g[v] != WALL:
-                seen[v] = 1
-                ap(v)
-            v = u - w
-            if not seen[v] and g[v] != WALL:
-                seen[v] = 1
-                ap(v)
-            v = u + w
-            if not seen[v] and g[v] != WALL:
-                seen[v] = 1
-                ap(v)
-        cur = nxt
-    return True
+    while True:
+        if end_s - h_s <= end_e - h_e:
+            ds += 1
+            while h_s < end_s:
+                u = q_s[h_s]
+                h_s += 1
+                v = u - 1
+                if dist_e[v]:
+                    return ds + dist_e[v] - 1
+                if not dist_s[v] and g[v] != WALL:
+                    dist_s[v] = ds + 1
+                    q_s.append(v)
+                v = u + 1
+                if dist_e[v]:
+                    return ds + dist_e[v] - 1
+                if not dist_s[v] and g[v] != WALL:
+                    dist_s[v] = ds + 1
+                    q_s.append(v)
+                v = u - w
+                if dist_e[v]:
+                    return ds + dist_e[v] - 1
+                if not dist_s[v] and g[v] != WALL:
+                    dist_s[v] = ds + 1
+                    q_s.append(v)
+                v = u + w
+                if dist_e[v]:
+                    return ds + dist_e[v] - 1
+                if not dist_s[v] and g[v] != WALL:
+                    dist_s[v] = ds + 1
+                    q_s.append(v)
+            if h_s == len(q_s):
+                return -1
+            end_s = len(q_s)
+        else:
+            de += 1
+            while h_e < end_e:
+                u = q_e[h_e]
+                h_e += 1
+                v = u - 1
+                if dist_s[v]:
+                    return dist_s[v] + de - 1
+                if not dist_e[v] and g[v] != WALL:
+                    dist_e[v] = de + 1
+                    q_e.append(v)
+                v = u + 1
+                if dist_s[v]:
+                    return dist_s[v] + de - 1
+                if not dist_e[v] and g[v] != WALL:
+                    dist_e[v] = de + 1
+                    q_e.append(v)
+                v = u - w
+                if dist_s[v]:
+                    return dist_s[v] + de - 1
+                if not dist_e[v] and g[v] != WALL:
+                    dist_e[v] = de + 1
+                    q_e.append(v)
+                v = u + w
+                if dist_s[v]:
+                    return dist_s[v] + de - 1
+                if not dist_e[v] and g[v] != WALL:
+                    dist_e[v] = de + 1
+                    q_e.append(v)
+            if h_e == len(q_e):
+                return -1
+            end_e = len(q_e)
 
 
 def solve_maze(rows, nrows, ncols):
-    """Build the padded grid for one maze and solve it."""
-    width = ncols + 2
-    total = (nrows + 2) * width
-    grid = bytearray(b'#' * total)
-    start = goal = -1
-    start_r = start_c = goal_r = goal_c = 0
-    for ri, row in enumerate(rows):
-        base = (ri + 1) * width + 1
-        grid[base:base + ncols] = row
+    """Solve one maze: parse it once, probe both ends, run the winner."""
+    width = ncols + 1
+    open_mask = int(b'\n'.join(rows).translate(_TR), 2)
+    start = goal = 0
+    sr = sc = er = ec = 0
+    for r, row in enumerate(rows):
         j = row.find(b'S')
         if j >= 0:
-            start = base + j
-            start_r, start_c = ri, j
+            sr, sc = r, j
+            start = 1 << _bit(r, j, nrows, ncols)
         j = row.find(b'E')
         if j >= 0:
-            goal = base + j
-            goal_r, goal_c = ri, j
-    # Far-apart ends on a near-open grid gain nothing from searching both
-    # ends: one queue is cheaper than two distance arrays. Sparse mazes
-    # stay bidirectional unless the probe finds a narrow corridor: when
-    # one end is shut in a small pocket, the pocket side exhausts itself
-    # in a few steps instead of the search walking the whole open
-    # component before concluding -1.
-    manhattan = abs(start_r - goal_r) + abs(start_c - goal_c)
-    if manhattan * 10 >= 9 * (nrows + ncols):
-        walls = 0
-        for row in rows:
-            walls += row.count(b'#')
-        cells = nrows * ncols
-        if (cells - walls) * 100 >= 99 * cells:
-            return solve_single(grid, width, total, start, goal)
-        if corridor_like(grid, width, total, start):
-            return solve_single(grid, width, total, start, goal)
-    return solve_bidir(grid, width, total, start, goal)
+            er, ec = r, j
+            goal = 1 << _bit(r, j, nrows, ncols)
+    status, depth, front, unvis = _probe(open_mask, width, start, goal,
+                                         PROBE_LEVELS)
+    if status == 1:
+        return depth
+    if status == -1:
+        return -1
+    if status == 2:
+        # A corridor out of the start: walk it cell by cell.
+        grid, w, total, s0, g0 = _build_flat(rows, nrows, ncols,
+                                             sr, sc, er, ec)
+        return _flat_single(grid, w, total, s0, g0)
+    # The start opens up; check the end before committing to bitsets.
+    status_e, depth_e, front_e, unvis_e = _probe(open_mask, width, goal,
+                                                start, PROBE_LEVELS)
+    if status_e == 1:
+        return depth_e
+    if status_e == -1:
+        return -1
+    if status_e == 2:
+        # A long tail into the exit: search both ends cell by cell.
+        grid, w, total, s0, g0 = _build_flat(rows, nrows, ncols,
+                                             sr, sc, er, ec)
+        return _flat_bidir(grid, w, total, s0, g0)
+    # Both ends open up: continue the two probes as a bitset search.
+    # The visited sets are disjoint exactly when the true distance is
+    # at least the levels already expanded from both ends together.
+    if ((unvis | unvis_e) & open_mask) == open_mask:
+        return _wg_bidir_seeded(open_mask, width, front, unvis, depth,
+                                front_e, unvis_e, depth_e)
+    return _wg_bidir(open_mask, width, start, goal)
 
 
 def solve_batch(data):
